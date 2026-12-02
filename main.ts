@@ -304,6 +304,39 @@ function splitCounts(vals: Int8Array, clues: number[], p: number): [number, numb
   return [filled, empty];
 }
 
+// Split counts of a cell on the line PERPENDICULAR to the branch line: given
+// a cell (x, y) and whether the branch line is a row, solve the crossing
+// line (the column when the branch line is a row, else the row) and return
+// the (filled, empty) split counts for that cell on it. Used to score a
+// branch cell by the JOINT row+column space: a cell whose row and column
+// are both constrained is far more constrained than a cell on one tight
+// line whose crossing line is loose.
+function crossSplit(
+  state: SolverState,
+  g: Grid,
+  cell: RankedCell,
+  branchIsRow: boolean,
+  budget: Budget,
+): [number, number] {
+  const { puzzle } = state;
+  const { width: w, height: h } = puzzle;
+  const vals: Int8Array = new Int8Array(branchIsRow ? h : w);
+  let clues: number[];
+  let p: number;
+  if (branchIsRow) {
+    for (let y = 0; y < h; y++) vals[y] = g.cells[y * w + cell.x];
+    clues = puzzle.cols[cell.x];
+    p = cell.y;
+  } else {
+    for (let x = 0; x < w; x++) vals[x] = g.cells[cell.y * w + x];
+    clues = puzzle.rows[cell.y];
+    p = cell.x;
+  }
+  const res: LineSolve = solveLine(vals, clues, budget);
+  if (!res.ok) return [0, 0];
+  return splitCounts(vals, clues, p, budget);
+}
+
 // ---------------------------------------------------------------------------
 // Grid + propagation.
 // ---------------------------------------------------------------------------
@@ -761,7 +794,22 @@ function dfs(state: SolverState, g: Grid, budget: Budget): Grid | null {
       cell: RankedCell;
       filled: { grid: Grid; state: SolverState };
       empty: { grid: Grid; state: SolverState };
+      jointF: number;
+      jointE: number;
     } | null = null;
+    // Every cell probed without a contradiction is a branch candidate.
+    // Score each by the JOINT row+column space: log(row split) + log(cross
+    // split) per value, and take the cell whose WORST value is smallest.
+    // A cell on one tight line whose crossing line is loose is a weak
+    // branch; a cell tight in both directions prunes far more.
+    const cands: {
+      cell: RankedCell;
+      filled: { grid: Grid; state: SolverState };
+      empty: { grid: Grid; state: SolverState };
+      joint: number;
+      jointF: number;
+      jointE: number;
+    }[] = [];
     let forced: boolean = false;
     const attempts: number = Math.min(PROBE_MAX, ranked.length);
     for (let a = 0; a < attempts; a++) {
@@ -793,9 +841,29 @@ function dfs(state: SolverState, g: Grid, budget: Budget): Grid | null {
         forced = true;
         break;
       }
-      if (bestCand === null) bestCand = { cell, filled: tFilled, empty: tEmpty };
+      const [xF, xE] = crossSplit(state, g, cell, branch.isRow, budget);
+      const jointF: number =
+        Math.log(Math.max(cell.filled, 1e-300)) + Math.log(Math.max(xF, 1e-300));
+      const jointE: number =
+        Math.log(Math.max(cell.empty, 1e-300)) + Math.log(Math.max(xE, 1e-300));
+      cands.push({
+        cell,
+        filled: tFilled,
+        empty: tEmpty,
+        joint: Math.max(jointF, jointE),
+        jointF,
+        jointE,
+      });
     }
     if (forced) continue;
+    if (cands.length > 0) {
+      cands.sort((a, b) => {
+        if (a.joint !== b.joint) return a.joint - b.joint;
+        if (a.cell.y !== b.cell.y) return a.cell.y - b.cell.y;
+        return a.cell.x - b.cell.x;
+      });
+      bestCand = cands[0];
+    }
 
     // Branching phase. Prefer the line's placements when there are few;
     // otherwise branch on the best probed cell (most-likely value first).
@@ -827,7 +895,13 @@ function dfs(state: SolverState, g: Grid, budget: Budget): Grid | null {
         if (!propagate(state, g, budget, [cell.y], [cell.x])) return null;
         continue;
       }
-      bestCand = { cell, filled: tFilled, empty: tEmpty };
+      bestCand = {
+        cell,
+        filled: tFilled,
+        empty: tEmpty,
+        jointF: Math.log(Math.max(cell.filled, 1e-300)),
+        jointE: Math.log(Math.max(cell.empty, 1e-300)),
+      };
     }
 
     if (branch.logCount <= Math.log(PLACEMENT_BRANCH_MAX + 0.5)) {
@@ -874,7 +948,7 @@ function dfs(state: SolverState, g: Grid, budget: Budget): Grid | null {
 
     if (bestCand !== null) {
       const order: { grid: Grid; state: SolverState }[] =
-        bestCand.cell.filled >= bestCand.cell.empty
+        bestCand.jointF >= bestCand.jointE
           ? [bestCand.filled, bestCand.empty]
           : [bestCand.empty, bestCand.filled];
       for (const child of order) {
